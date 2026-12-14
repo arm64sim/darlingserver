@@ -1090,7 +1090,9 @@ bank_account_alloc_init(
 	bank_task_reference(bank_secureoriginator);
 	bank_task_reference(bank_proximateprocess);
 #if CONFIG_THREAD_GROUPS
+#ifndef __DARLING__ // no thread groups in darlingserver (duct-tape misc.c): every task's is NULL, as arm64's
 	assert(new_bank_account->ba_thread_group != NULL);
+#endif
 	thread_group_retain(new_bank_account->ba_thread_group);
 #endif
 
@@ -1273,7 +1275,9 @@ bank_account_dealloc_with_sync(
 	bank_task_dealloc(bank_secureoriginator, 1);
 	bank_task_dealloc(bank_proximateprocess, 1);
 #if CONFIG_THREAD_GROUPS
+#ifndef __DARLING__ // no thread groups in darlingserver (duct-tape misc.c): every task's is NULL, as arm64's
 	assert(bank_account->ba_thread_group != NULL);
+#endif
 	thread_group_release(bank_account->ba_thread_group);
 #endif
 
