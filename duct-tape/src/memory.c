@@ -1798,7 +1798,39 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
 
 	if (!IP_VALID(port)) {
 		// anonymous memory, like mach_vm_allocate
-		addr = dtape_hooks->task_allocate_pages(target_map->dtape_task->context, dtape_byte_count_to_page_count_round_up(size), prot, hint, memflags);
+		// x86Sim: and where XNU's vm_map_enter puts it: VM_FLAGS_ANYWHERE at an address with no bit of `mask` set. The
+		// mask was ignored, so a mapping came at page alignment only. JavaScriptCore reserves its structure heap so
+		// (StructureMemoryManager: 512 MB aligned to 512 MB, max protection RW, which libsyscall sends here rather than
+		// to the vm_map trap) and asserts the alignment: Safari, and every WKWebView, died with SIGTRAP at its first
+		// web view on an arm64 host. (On x86-64, libarm64jit placed the mapping at an aligned address first.) A
+		// reservation of size + mask + 1 without access gives an aligned address; the mapping takes it, the rest goes.
+		// The memory-entry path below is still placed at page alignment.
+		const uint64_t hp = sysconf(_SC_PAGESIZE);
+		const uint64_t pages = dtape_byte_count_to_page_count_round_up(size);
+		uintptr_t res = 0;
+		uint64_t res_size = 0;
+		if ((flags & VM_FLAGS_ANYWHERE) && (mask & ~(hp - 1)) != 0) {
+			res_size = pages * hp + ((mask + hp) & ~(hp - 1));
+			res = dtape_hooks->task_allocate_pages(target_map->dtape_task->context, res_size / hp, 0 /* PROT_NONE */, 0, 0);
+			if (!res) {
+				return KERN_NO_SPACE;
+			}
+			hint = (res + mask) & ~(uintptr_t)mask;
+			memflags |= dtape_memory_flag_fixed | dtape_memory_flag_overwrite;
+		}
+		addr = dtape_hooks->task_allocate_pages(target_map->dtape_task->context, pages, prot, hint, memflags);
+		if (res) {
+			if (!addr) {
+				dtape_hooks->task_free_pages(target_map->dtape_task->context, res, res_size / hp);
+				return KERN_NO_SPACE;
+			}
+			if (addr > res) {
+				dtape_hooks->task_free_pages(target_map->dtape_task->context, res, (addr - res) / hp);
+			}
+			if (res + res_size > addr + pages * hp) {
+				dtape_hooks->task_free_pages(target_map->dtape_task->context, addr + pages * hp, (res + res_size - addr - pages * hp) / hp);
+			}
+		}
 		if (!addr) {
 			return KERN_NO_SPACE;
 		}
