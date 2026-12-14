@@ -21,6 +21,13 @@ typedef struct dtape_map_shared_descriptor {
 	// (x86Sim: one list per hash bucket of the inode; the list of all descriptors was walked for every share)
 	struct dtape_map_shared_descriptor* all_next;
 	struct dtape_map_shared_descriptor** all_prev;
+	// x86Sim: the parts of a memory entry over several mappings that are other memfds (x86sim_share_pieces): a mapping
+	// of [offset, offset + size) of this memfd maps `desc` from src_offset there instead (memfd holds only a copy)
+	struct x86sim_entry_piece {
+		uint64_t offset, size, src_offset;
+		struct dtape_map_shared_descriptor* desc;
+	}* pieces;
+	uint32_t piece_count;
 } dtape_map_shared_descriptor_t;
 
 typedef struct dtape_map_shared_entry {
