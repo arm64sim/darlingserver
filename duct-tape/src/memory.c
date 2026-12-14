@@ -186,6 +186,8 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
 
 	desc->memfd = memfd;
 	desc->size = size;
+	desc->pieces = NULL;
+	desc->piece_count = 0;
 
 	// x86Sim: register by inode (x86_64 glibc struct stat: st_ino at offset 8)
 	uint64_t st[18];
@@ -238,6 +240,10 @@ static void dtape_map_shared_descriptor_release(dtape_map_shared_descriptor_t* d
 	dtape_mutex_unlock(&all_descriptors_lock);
 
 	close(desc->memfd);
+	for (uint32_t i = 0; i < desc->piece_count; ++i) {
+		dtape_map_shared_descriptor_release(desc->pieces[i].desc);
+	}
+	free(desc->pieces);
 	free(desc);
 };
 
@@ -1328,10 +1334,14 @@ static kern_return_t x86sim_fill_memfd(vm_map_t map, uintptr_t start, int fd, ui
 // On XNU each page of the range belongs to a single object, and making a memory entry never changes the mappings of
 // any other. Here, each piece is copied into the memfd at its offset (holes stay zero); only private anonymous pieces
 // (the process's own memory, which the entry is meant to share) are mapped over by the memfd, each with its own
-// protection. Mappings of files and of other memfds keep their pages, and the entry holds a copy of them.
+// protection. Mappings of files and of other memfds keep their pages. The entry holds a copy of a file's; a piece of
+// another memfd is recorded in desc->pieces, and a mapping of the entry maps that memfd there (x86sim_map_pieces), so
+// it shares those pages as on XNU (#439: libchannel's ring, whose data pages are remapped onto a mirror, handed out
+// as one entry: the receiver read a stale copy of the data pages and closed the channel).
 // *out_remapped says whether any piece now maps the memfd.
-static kern_return_t x86sim_share_pieces(vm_map_t map, uintptr_t start, size_t size, int memfd, bool snapshot, bool* out_remapped) {
+static kern_return_t x86sim_share_pieces(vm_map_t map, uintptr_t start, size_t size, dtape_map_shared_descriptor_t* desc, bool snapshot, bool* out_remapped) {
 	void* ctx = map->dtape_task->context;
+	int memfd = desc->memfd;
 	uintptr_t end = start + size;
 	uintptr_t at = start;
 	*out_remapped = false;
@@ -1361,6 +1371,16 @@ static kern_return_t x86sim_share_pieces(vm_map_t map, uintptr_t start, size_t s
 			return kr;
 		}
 		X86SIM_MSTAT(16);
+		dtape_map_shared_descriptor_t* other = ri.shared ? dtape_map_shared_descriptor_find_inode(ri.inode) : NULL;
+		if (other) {
+			struct x86sim_entry_piece* p = realloc(desc->pieces, (desc->piece_count + 1) * sizeof(*p));
+			if (!p) {
+				dtape_map_shared_descriptor_release(other);
+				return KERN_RESOURCE_SHORTAGE;
+			}
+			desc->pieces = p;
+			p[desc->piece_count++] = (struct x86sim_entry_piece){ at - start, piece_end - at, ri.map_offset + (at - ri.start_address), other };
+		}
 		if (!snapshot && !ri.shared && ri.inode == 0) {
 			// still the same mapping after the copy (another thread may have mapped something over it meanwhile)
 			dtape_memory_region_info_t now;
@@ -1407,6 +1427,9 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 	// MAP_SHARED mapping of one of our memfds is shared as that memfd (whether or not an entry says so);
 	// for private memory, an entry whose memfd no longer holds the same bytes is stale (see below).
 	uint64_t region_end = region_info.start_address + (region_info.page_count << map->dtape_page_shift);
+	// x86Sim (#439): entries are forgotten below only within the first mapping. In a range of several mappings, the
+	// entries of the later ones keep their memfds alive, and x86sim_share_pieces shares those memfds by them.
+	uint64_t forget_end = region_end < start + size ? region_end : start + size;
 	bool snapshot = false;
 	if (region_info.shared && region_end >= start + size) {
 		dtape_map_shared_descriptor_t* found = dtape_map_shared_descriptor_find_inode(region_info.inode);
@@ -1440,8 +1463,8 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 		// snapshot below without touching the process's mapping.
 		dtape_map_shared_entry_t* entry;
 		dtape_map_shared_entry_t* tmp;
-		DTAPE_FOREACH_OVERLAP_SAFE(entry, tmp, map, start, size) {
-			if (entry->address + entry->size <= start || entry->address >= start + size) {
+		DTAPE_FOREACH_OVERLAP_SAFE(entry, tmp, map, start, forget_end - start) {
+			if (entry->address + entry->size <= start || entry->address >= forget_end) {
 				continue;
 			}
 			RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry);
@@ -1485,8 +1508,8 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 		// it crashed encoding the NULL shmem object (icons never reached SpringBoard).
 		dtape_map_shared_entry_t* entry;
 		dtape_map_shared_entry_t* tmp;
-		DTAPE_FOREACH_OVERLAP_SAFE(entry, tmp, map, start, size) {
-			if (entry->address + entry->size <= start || entry->address >= start + size) {
+		DTAPE_FOREACH_OVERLAP_SAFE(entry, tmp, map, start, forget_end - start) {
+			if (entry->address + entry->size <= start || entry->address >= forget_end) {
 				continue;
 			}
 			RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry);
@@ -1511,7 +1534,7 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 		// their memfd (the MAP_SHARED path above) and copies the rest again.
 		bool remapped = false;
 		// (a file at `start` asks for a snapshot of that file's pages only: x86sim_share_pieces never maps over them)
-		kern_return_t kr = x86sim_share_pieces(map, start, size, memfd, snapshot && !region_info.shared, &remapped);
+		kern_return_t kr = x86sim_share_pieces(map, start, size, descriptor, snapshot && !region_info.shared, &remapped);
 		X86SIM_MSTAT(remapped ? 5 : 6);
 		x86sim_rpcstat_add(411, size >> 10);
 		if (kr != KERN_SUCCESS) {
@@ -1666,6 +1689,38 @@ static uint64_t x86sim_mstat_us(void) {
 };
 static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t initial_size, mach_vm_offset_t mask, int flags, ipc_port_t port, vm_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inheritance);
 
+// x86Sim (#439): the pieces of `desc` that are other memfds (x86sim_share_pieces), within [offset, offset + size). With
+// `map`, they are mapped at `addr` (which maps `offset`) from their own memfd; without, their current contents are copied
+// into desc's memfd, for a copy of the entry.
+static bool x86sim_map_pieces(vm_map_t map, dtape_map_shared_descriptor_t* desc, uint64_t offset, uint64_t size, uintptr_t addr, int prot) {
+	for (uint32_t i = 0; i < desc->piece_count; ++i) {
+		struct x86sim_entry_piece* p = &desc->pieces[i];
+		uint64_t lo = p->offset > offset ? p->offset : offset;
+		uint64_t hi = p->offset + p->size < offset + size ? p->offset + p->size : offset + size;
+		if (lo >= hi) {
+			continue;
+		}
+		uint64_t src = p->src_offset + (lo - p->offset);
+		if (map) {
+			if (dtape_hooks->task_map_file(map->dtape_task->context, p->desc->memfd, dtape_byte_count_to_page_count_round_up(hi - lo), prot, addr + (lo - offset),
+					src >> map->dtape_page_shift, dtape_memory_flag_fixed | dtape_memory_flag_overwrite) != addr + (lo - offset)) {
+				return false;
+			}
+			continue;
+		}
+		void* m = mmap(NULL, hi - lo, PROT_READ, MAP_SHARED, p->desc->memfd, src);
+		if (m == MAP_FAILED) {
+			return false;
+		}
+		long r = pwrite(desc->memfd, m, hi - lo, lo);
+		munmap(m, hi - lo);
+		if (r != (long)(hi - lo)) {
+			return false;
+		}
+	}
+	return true;
+};
+
 // x86Sim: a copy=TRUE mach_vm_map of the memory entry `entry_name` into the calling task, done by the caller itself
 // (libsystem_kernel's mach_vm_map; RPC x86sim_entry_copy_fd): returns a dup of the entry's memfd, the byte offset and
 // size of the pages the mapping covers and what VM_FLAGS_RETURN_DATA_ADDR adds to the address, exactly as
@@ -1686,7 +1741,8 @@ int dtape_entry_copy_fd(uint32_t entry_name, uint64_t offset, uint64_t size, int
 		if (page_offset + map_size > entry->size && page_offset < entry->size) {
 			map_size = mach_vm_round_page(entry->size - page_offset);
 		}
-		if (page_offset + map_size <= entry->size && !(map_size >= 0x40000 && x86sim_frozen_enabled())) {
+		if (page_offset + map_size <= entry->size && !(map_size >= 0x40000 && x86sim_frozen_enabled()) &&
+			x86sim_map_pieces(NULL, entry->dtape_descriptor, entry->offset + page_offset, map_size, 0, 0)) {
 			int fd = dup(((dtape_map_shared_descriptor_t*)entry->dtape_descriptor)->memfd);
 			if (fd >= 0) {
 				*out_fd = fd;
@@ -1765,6 +1821,9 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
 		size = mach_vm_round_page(entry->size - page_offset);
 	}
 
+	if (copy && !x86sim_map_pieces(NULL, descriptor, file_offset, size, 0, 0)) {
+		return KERN_FAILURE;
+	}
 	int frozen_fd = (copy && size >= 0x40000) ? x86sim_frozen_snapshot(descriptor->memfd, file_offset, size) : -1;
 	X86SIM_MSTAT(frozen_fd >= 0 ? 7 : copy ? 8 : 9);
 	if (frozen_fd >= 0) {
@@ -1805,6 +1864,10 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
 		addr = dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd, dtape_byte_count_to_page_count_round_up(size), prot, hint, file_offset >> target_map->dtape_page_shift, memflags);
 		if (!addr) {
 			return KERN_NO_SPACE;
+		}
+		if (!x86sim_map_pieces(target_map, descriptor, file_offset, size, addr, prot)) {
+			dtape_hooks->task_free_pages(target_map->dtape_task->context, addr, dtape_byte_count_to_page_count_round_up(size));
+			return KERN_FAILURE;
 		}
 		dtape_map_shared_entry_t* shared = dtape_map_shared_entry_create(addr, size, file_offset >> target_map->dtape_page_shift, descriptor);
 		if (shared) {
