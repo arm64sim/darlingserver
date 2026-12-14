@@ -736,7 +736,9 @@ static kern_return_t x86sim_copyout_frozen(vm_map_t map, vm_map_address_t* addr,
 		return KERN_SUCCESS;
 	}
 	dtape_memory_region_info_t info;
-	if (!(*addr & 0xfff) && !(copy_size & 0xfff) && dtape_hooks->task_get_memory_region_info(map->dtape_task->context, *addr, &info) &&
+	// whole pages of the task (the host's: 16 KB on Apple silicon), or the mapping would cover memory past the range
+	const uint64_t page_mask = (1ULL << map->dtape_page_shift) - 1;
+	if (!(*addr & page_mask) && !(copy_size & page_mask) && dtape_hooks->task_get_memory_region_info(map->dtape_task->context, *addr, &info) &&
 		!info.shared && info.inode == 0 && info.start_address + (info.page_count << map->dtape_page_shift) >= *addr + copy_size) {
 		int prot = 0;
 		if (info.protection & dtape_memory_protection_read) prot |= PROT_READ;
@@ -912,7 +914,7 @@ static bool dtape_region_matches_descriptor(vm_map_t map, uintptr_t start, size_
 	if (!buf && !(buf = malloc(chunk))) {
 		return false;
 	}
-	uint64_t map_start = byte_offset & ~4095ULL;
+	uint64_t map_start = byte_offset & ~((1ULL << map->dtape_page_shift) - 1);   // mmap takes whole host pages
 	size_t lead = byte_offset - map_start;
 	char* src = mmap(NULL, size + lead, PROT_READ, MAP_SHARED, descriptor->memfd, map_start);
 	if (src == MAP_FAILED) {
