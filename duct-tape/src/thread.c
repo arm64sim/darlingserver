@@ -1535,12 +1535,14 @@ thread_set_state(
 #if __aarch64__
 			case ARM_THREAD_STATE:
 			{
-				// Unified thread state: auto-select 64-bit for ARM64 tasks
-				dtape_arm64_thread_state_t* s64 = (dtape_arm64_thread_state_t*) state;
-				if (state_count < DTAPE_ARM_THREAD_STATE64_COUNT)
+				// arm64sim: the unified state (XNU's machine_thread_set_state): an arm_state_hdr_t (flavor, count) and
+				// then the 64-bit state, which this header must name for a 64-bit task
+				const arm_unified_thread_state_t* u = (const arm_unified_thread_state_t*) state;
+				if (state_count < ARM_UNIFIED_THREAD_STATE_COUNT || u->ash.flavor != ARM_THREAD_STATE64
+					|| u->ash.count != ARM_THREAD_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				memcpy(&user_state->arm_thread_state, s64, sizeof(*s64));
+				memcpy(&user_state->arm_thread_state, &u->ts_64, sizeof(user_state->arm_thread_state));
 				return KERN_SUCCESS;
 			}
 			case ARM_DEBUG_STATE64:
@@ -1558,8 +1560,48 @@ thread_set_state(
 	return KERN_FAILURE;
 }
 
+static kern_return_t
+thread_get_state_now(
+    register thread_t       thread,
+    int                     flavor,
+    thread_state_t          state,          /* pointer to OUT array */
+    mach_msg_type_number_t  *state_count,   /*IN/OUT*/
+    boolean_t               to_user);
+
+static bool dtape_thread_hold(thread_t xthread);
+
+// arm64sim: the state of another thread that runs, as XNU's thread_get_state_internal gets it: the thread is held
+// and stopped (thread_hold + thread_stop: here the suspension signal, after which the thread waits in sigexc with
+// its registers given to darlingserver), read, then let go. Without this, a thread that wasn't suspended or in a
+// signal handler answered default_state, all zeros: an incremental conservative GC (Boehm in Unity's IL2CPP) reads
+// running threads without suspending them, and scanned from sp 0 (tests/arm64/getstaterun.sim). x86-64 tasks keep
+// their behaviour: libarm64jit answers its guests' threads itself.
 kern_return_t
 thread_get_state_internal(
+    register thread_t       thread,
+    int                     flavor,
+    thread_state_t          state,          /* pointer to OUT array */
+    mach_msg_type_number_t  *state_count,   /*IN/OUT*/
+    boolean_t               to_user)
+{
+#if __aarch64__
+	dtape_thread_t* dthread = dtape_thread_for_xnu_thread(thread);
+	dtape_task_t* dtask = dtape_task_for_thread(dthread);
+	if (dtask->architecture == dserver_rpc_architecture_arm64 && thread != current_thread()
+		&& LIST_FIRST(&dthread->user_states) == &dthread->default_state) {
+		if (!dtape_thread_hold(thread))
+			return KERN_TERMINATED;
+		thread_wait(thread, FALSE);
+		kern_return_t kr = thread_get_state_now(thread, flavor, state, state_count, to_user);
+		thread_release(thread);
+		return kr;
+	}
+#endif
+	return thread_get_state_now(thread, flavor, state, state_count, to_user);
+}
+
+static kern_return_t
+thread_get_state_now(
     register thread_t       thread,
     int                     flavor,
     thread_state_t          state,          /* pointer to OUT array */
@@ -1874,13 +1916,18 @@ thread_get_state_internal(
 #if __aarch64__
 			case ARM_THREAD_STATE:
 			{
-				// Unified thread state: return 64-bit for ARM64 tasks
-				dtape_arm64_thread_state_t* s = (dtape_arm64_thread_state_t*) state;
-				if (*state_count < DTAPE_ARM_THREAD_STATE64_COUNT)
+				// arm64sim: the unified state as XNU's machine_thread_get_state answers it for a 64-bit task: an
+				// arm_state_hdr_t naming ARM_THREAD_STATE64, then that state (ARM_UNIFIED_THREAD_STATE; Boehm GC and
+				// crash reporters read it). This had the 64-bit state at the header's place, every field one off.
+				arm_unified_thread_state_t* u = (arm_unified_thread_state_t*) state;
+				if (*state_count < ARM_UNIFIED_THREAD_STATE_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				*state_count = DTAPE_ARM_THREAD_STATE64_COUNT;
-				memcpy(s, &user_state->arm_thread_state, sizeof(*s));
+				memset(u, 0, sizeof(*u));
+				u->ash.flavor = ARM_THREAD_STATE64;
+				u->ash.count = ARM_THREAD_STATE64_COUNT;
+				memcpy(&u->ts_64, &user_state->arm_thread_state, sizeof(user_state->arm_thread_state));
+				*state_count = ARM_UNIFIED_THREAD_STATE_COUNT;
 
 				return KERN_SUCCESS;
 			}
