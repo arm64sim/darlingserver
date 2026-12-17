@@ -96,7 +96,8 @@ typedef enum dtape_memory_flags {
 	dtape_memory_flag_none = 0,
 	dtape_memory_flag_fixed = 1ULL << 0,
 	dtape_memory_flag_overwrite = 1ULL << 1,
-	dtape_memory_flag_private = 1ULL << 2, // x86Sim: task_map_file maps MAP_PRIVATE (copy-on-write)
+	dtape_memory_flag_readonly_backing = 1ULL << 2, // memory.c only: never reaches task_map_file
+	dtape_memory_flag_private = 1ULL << 3, // x86Sim: task_map_file maps MAP_PRIVATE (copy-on-write)
 } dtape_memory_flags_t;
 
 #if DSERVER_EXTENDED_DEBUG
