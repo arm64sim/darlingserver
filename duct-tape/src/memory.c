@@ -60,6 +60,11 @@ int dup(int fd); // x86Sim: dtape_memfd_for_region
 int ftruncate(int fd, off_t length);
 long pwrite(int fd, const void* buf, size_t count, off_t offset); // x86Sim: x86sim_fill_memfd (ssize_t)
 int fstat(int fd, void* buf); // x86Sim: x86_64 struct stat, only st_ino is read
+int open(const char* path, int flags, ...);
+int snprintf(char* buffer, size_t size, const char* format, ...);
+
+#define LINUX_O_RDONLY 0
+#define LINUX_O_CLOEXEC 02000000
 
 // x86Sim: all shared descriptors, to look them up by inode
 // x86Sim: hashed by inode (see dtape_map_shared_descriptor_find_inode)
@@ -602,18 +607,31 @@ int (copyin)(const user_addr_t user_addr, void* kernel_addr, vm_size_t nbytes) {
 	return (copyinmap(current_map(), user_addr, kernel_addr, nbytes) == KERN_SUCCESS) ? 0 : EFAULT;
 };
 
-int (copyout)(const void* kernel_addr, user_addr_t user_addr, vm_size_t nbytes) {
+/* explicit destination map (see memory.h). */
+int dtape_copyout_on_map(vm_map_t map, const void* kernel_addr, user_addr_t user_addr, vm_size_t nbytes) {
 	// it doesn't actually modify kernel_addr
-	return (copyoutmap(current_map(), (void*)kernel_addr, user_addr, nbytes) == KERN_SUCCESS) ? 0 : EFAULT;
+	return (copyoutmap(map, (void*)kernel_addr, user_addr, nbytes) == KERN_SUCCESS) ? 0 : EFAULT;
 };
 
+int (copyout)(const void* kernel_addr, user_addr_t user_addr, vm_size_t nbytes) {
+	return dtape_copyout_on_map(current_map(), kernel_addr, user_addr, nbytes);
+};
+
+#ifndef copyinmsg
 int copyinmsg(const user_addr_t user_addr, char* kernel_addr, mach_msg_size_t nbytes) {
 	return (copyin)(user_addr, kernel_addr, nbytes);
 };
+#endif
 
-int copyoutmsg(const char* kernel_addr, user_addr_t user_addr, mach_msg_size_t nbytes) {
-	return (copyout)(kernel_addr, user_addr, nbytes);
+int dtape_copyoutmsg_on_map(vm_map_t map, const char* kernel_addr, user_addr_t user_addr, mach_msg_size_t nbytes) {
+	return dtape_copyout_on_map(map, kernel_addr, user_addr, nbytes);
 };
+
+#ifndef copyoutmsg
+int copyoutmsg(const char* kernel_addr, user_addr_t user_addr, mach_msg_size_t nbytes) {
+	return dtape_copyoutmsg_on_map(current_map(), kernel_addr, user_addr, nbytes);
+};
+#endif
 
 kern_return_t kmem_suballoc(vm_map_t parent, vm_offset_t* addr, vm_size_t size, boolean_t pageable, int flags, vm_map_kernel_flags_t vmk_flags, vm_tag_t tag, vm_map_t* new_map) {
 	// this is enough to satisfy ipc_init
@@ -1692,7 +1710,24 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
 // x86Sim (#439): the pieces of `desc` that are other memfds (x86sim_share_pieces), within [offset, offset + size). With
 // `map`, they are mapped at `addr` (which maps `offset`) from their own memfd; without, their current contents are copied
 // into desc's memfd, for a copy of the entry.
-static bool x86sim_map_pieces(vm_map_t map, dtape_map_shared_descriptor_t* desc, uint64_t offset, uint64_t size, uintptr_t addr, int prot) {
+// Maps `page_count` pages of `memfd` from `page_offset` into the task. dtape_memory_flag_readonly_backing maps a read-only
+// descriptor of the same object: a shared Linux mapping of a writable fd lets mprotect add write access later.
+static uintptr_t dtape_task_map_memfd(vm_map_t map, int memfd, uint64_t page_count, int prot, uintptr_t address, uint64_t page_offset, dtape_memory_flags_t flags) {
+	if (flags & dtape_memory_flag_readonly_backing) {
+		char path[sizeof("/proc/self/fd/2147483647")];
+		snprintf(path, sizeof(path), "/proc/self/fd/%d", memfd);
+		int fd = open(path, LINUX_O_RDONLY | LINUX_O_CLOEXEC);
+		if (fd < 0)
+			return 0;
+		uintptr_t mapped = dtape_hooks->task_map_file(map->dtape_task->context, fd, page_count, prot,
+			address, page_offset, flags & ~dtape_memory_flag_readonly_backing);
+		close(fd);
+		return mapped;
+	}
+	return dtape_hooks->task_map_file(map->dtape_task->context, memfd, page_count, prot, address, page_offset, flags);
+};
+
+static bool x86sim_map_pieces(vm_map_t map, dtape_map_shared_descriptor_t* desc, uint64_t offset, uint64_t size, uintptr_t addr, int prot, dtape_memory_flags_t backing) {
 	for (uint32_t i = 0; i < desc->piece_count; ++i) {
 		struct x86sim_entry_piece* p = &desc->pieces[i];
 		uint64_t lo = p->offset > offset ? p->offset : offset;
@@ -1702,8 +1737,8 @@ static bool x86sim_map_pieces(vm_map_t map, dtape_map_shared_descriptor_t* desc,
 		}
 		uint64_t src = p->src_offset + (lo - p->offset);
 		if (map) {
-			if (dtape_hooks->task_map_file(map->dtape_task->context, p->desc->memfd, dtape_byte_count_to_page_count_round_up(hi - lo), prot, addr + (lo - offset),
-					src >> map->dtape_page_shift, dtape_memory_flag_fixed | dtape_memory_flag_overwrite) != addr + (lo - offset)) {
+			if (dtape_task_map_memfd(map, p->desc->memfd, dtape_byte_count_to_page_count_round_up(hi - lo), prot, addr + (lo - offset),
+					src >> map->dtape_page_shift, dtape_memory_flag_fixed | dtape_memory_flag_overwrite | backing) != addr + (lo - offset)) {
 				return false;
 			}
 			continue;
@@ -1742,7 +1777,7 @@ int dtape_entry_copy_fd(uint32_t entry_name, uint64_t offset, uint64_t size, int
 			map_size = mach_vm_round_page(entry->size - page_offset);
 		}
 		if (page_offset + map_size <= entry->size && !(map_size >= 0x40000 && x86sim_frozen_enabled()) &&
-			x86sim_map_pieces(NULL, entry->dtape_descriptor, entry->offset + page_offset, map_size, 0, 0)) {
+			x86sim_map_pieces(NULL, entry->dtape_descriptor, entry->offset + page_offset, map_size, 0, 0, 0)) {
 			int fd = dup(((dtape_map_shared_descriptor_t*)entry->dtape_descriptor)->memfd);
 			if (fd >= 0) {
 				*out_fd = fd;
@@ -1821,7 +1856,7 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
 		size = mach_vm_round_page(entry->size - page_offset);
 	}
 
-	if (copy && !x86sim_map_pieces(NULL, descriptor, file_offset, size, 0, 0)) {
+	if (copy && !x86sim_map_pieces(NULL, descriptor, file_offset, size, 0, 0, 0)) {
 		return KERN_FAILURE;
 	}
 	int frozen_fd = (copy && size >= 0x40000) ? x86sim_frozen_snapshot(descriptor->memfd, file_offset, size) : -1;
@@ -1861,11 +1896,13 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
 			return KERN_FAILURE;
 		}
 	} else {
-		addr = dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd, dtape_byte_count_to_page_count_round_up(size), prot, hint, file_offset >> target_map->dtape_page_shift, memflags);
+		// a mapping whose maximum protection has no write can't be made writable later (upstream 63d70c2)
+		dtape_memory_flags_t backing = (max_protection & VM_PROT_WRITE) ? dtape_memory_flag_none : dtape_memory_flag_readonly_backing;
+		addr = dtape_task_map_memfd(target_map, descriptor->memfd, dtape_byte_count_to_page_count_round_up(size), prot, hint, file_offset >> target_map->dtape_page_shift, memflags | backing);
 		if (!addr) {
 			return KERN_NO_SPACE;
 		}
-		if (!x86sim_map_pieces(target_map, descriptor, file_offset, size, addr, prot)) {
+		if (!x86sim_map_pieces(target_map, descriptor, file_offset, size, addr, prot, backing)) {
 			dtape_hooks->task_free_pages(target_map->dtape_task->context, addr, dtape_byte_count_to_page_count_round_up(size));
 			return KERN_FAILURE;
 		}
@@ -2001,6 +2038,9 @@ kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size
 	if (error == 3 /* Linux ESRCH */) {
 		// the task died (also while the call was under way): what a message to a dead task's port gets on macOS
 		return MACH_SEND_INVALID_DEST;
+	}
+	if (error == 13 /* Linux EACCES */) {
+		return KERN_PROTECTION_FAILURE;
 	}
 	if (error != 0) {
 		return KERN_FAILURE;

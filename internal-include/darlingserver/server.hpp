@@ -89,6 +89,7 @@ namespace DarlingServer {
 		static Server& sharedInstance();
 
 		void scheduleThread(std::shared_ptr<Thread> thread);
+		void dispatchRingCall(std::shared_ptr<Thread> thread);
 
 		// x86Sim: the epoll thread runs the microthreads itself (DSERVER_INLINE, default on with one worker)
 		bool inlineWork() const { return _workQueue.isInline(); };
