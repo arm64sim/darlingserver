@@ -1605,7 +1605,7 @@ thread_set_special_port(
 	}
 
 #ifdef __DARLING__
-	// x86Sim: only an immovable send right, as xnu-12377 (see task_set_special_port())
+	// x86Sim: only an immovable send right, as xnu-12377 (ipc_can_stash_naked_send()) and task_set_special_port()
 	if (IP_VALID(port) && port->ip_immovable_send) {
 #else
 	if (IP_VALID(port) && (port->ip_immovable_receive || port->ip_immovable_send)) {
@@ -1898,9 +1898,7 @@ task_set_special_port(
 	}
 
 #ifdef __DARLING__
-	// x86Sim: as xnu-12377 (ipc_can_stash_naked_send()): only an immovable send right can't be stashed, so that no
-	// other process can retrieve it through the matching get call; a port whose receive right is immovable can
-	// (xnu-7195 refused both)
+	/* Stashing a send right does not move its guarded receive right. */
 	if (IP_VALID(port) && port->ip_immovable_send) {
 #else
 	if (IP_VALID(port) && (port->ip_immovable_receive || port->ip_immovable_send)) {
@@ -2090,7 +2088,7 @@ mach_ports_register(
 	for (i = 0; i < portsCnt; i++) {
 		ports[i] = memory[i];
 #ifdef __DARLING__
-		// x86Sim: only an immovable send right, as xnu-12377 (see task_set_special_port())
+		/* Only the send right is stashed in the task. */
 		if (IP_VALID(ports[i]) && ports[i]->ip_immovable_send) {
 #else
 		if (IP_VALID(ports[i]) && (ports[i]->ip_immovable_receive || ports[i]->ip_immovable_send)) {

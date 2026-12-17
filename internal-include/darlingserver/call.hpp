@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 namespace DarlingServer {
+	class RpcRingLane;
 	class CallWithReply;
 	class Process;
 
@@ -59,6 +60,8 @@ namespace DarlingServer {
 
 		// A Call rejected in setPendingCall never entered a thread slot; its -EAGAIN reply must not deactivate one.
 		bool _armingRefused = false;
+		uint32_t _rpcRingOffer = 0;
+		std::shared_ptr<RpcRingLane> _rpcRingReply;
 
 		// under the target's code signing policy, whether `tracer` may trace `target`; 0, EPERM or EBUSY
 		int _mediateAttach(std::shared_ptr<Process> target, std::shared_ptr<Process> tracer);
@@ -71,6 +74,9 @@ namespace DarlingServer {
 		virtual ~Call();
 
 		static std::shared_ptr<Call> callFromMessage(Message&& requestMessage);
+		static bool submitRingRequest(const std::shared_ptr<Thread>& thread,
+			const std::shared_ptr<RpcRingLane>& lane, dserver_rpc_callhdr_t header);
+		const std::shared_ptr<RpcRingLane>& rpcRingReply() const { return _rpcRingReply; }
 
 		virtual Number number() const = 0;
 		// x86Sim (willi/darlingserver#14): mldr's checkin or thread-exit checkout, not libsystem's (fork child, exec)
