@@ -1033,6 +1033,14 @@ void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
 	}
 };
 
+// a call that came through a shared-memory RPC lane (call.cpp)
+void DarlingServer::Server::dispatchRingCall(std::shared_ptr<Thread> thread) {
+	scheduleThread(std::move(thread));
+	if (_spinNs) {
+		_lastCallNs = monotonicNs(); // x86Sim: as the main loop does for a socket call
+	}
+}
+
 // x86Sim (willi/darlingserver#13): a thread is on the work queue once at most, as XNU's thread_setrun() puts a thread
 // on one run queue only. A second entry ran doWork() once too often, and one that found the thread suspended in a wait
 // resumed it with no wakeup: an S2C caller's reply wait then returned "interrupted", and the reply that came later was
