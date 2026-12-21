@@ -69,6 +69,16 @@ void dtape_spawn_port_actions_destroy(dtape_spawn_port_actions_t* actions);
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
 // arms a new thread with the task-wide debug state (task_set_state), if the task has one
 void dtape_thread_inherit_debug_state(dtape_thread_t* thread);
+
+/**
+ * Records the shared-memory object mapped at @p address in @p task. The
+ * descriptor must cover @p size bytes from offset zero. The task map takes
+ * ownership of @p fd, including on failure.
+ *
+ * Returns zero or an errno value.
+ */
+int dtape_task_register_shared_memory(dtape_task_t* task, int fd, uint64_t address, uint64_t size);
+
 dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context);
 dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial_value);
 
@@ -80,6 +90,13 @@ dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial
  * and `dtape_fileport_result_invalid_port` if the right could not be added to the task.
  */
 dtape_fileport_result_t dtape_fileport_makeport(dtape_task_t* task, int fd, uint32_t* out_port_name);
+
+/**
+ * Internal variant for descriptors carrying an additional service hold.
+ * release(context) runs once, even if allocation or publication fails.
+ */
+dtape_fileport_result_t dtape_fileport_makeport_with_release(dtape_task_t* task, int fd, uint32_t* out_port_name,
+    void (*release)(void*), void* context);
 
 /**
  * Stores a new descriptor (a `dup()` of the one held by the fileport named @p port_name in @p task) in @p out_fd.
