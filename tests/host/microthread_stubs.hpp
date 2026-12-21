@@ -101,6 +101,8 @@ struct Thread: std::enable_shared_from_this<Thread> {
 		std::function<void()> continuation;
 		std::deque<int> savedReplies;
 		std::shared_ptr<Call> interruptedCall;
+		void* handlerStackBase = nullptr;
+		StackPool::Stack handlerStack;
 	};
 	int _tid = 1, _nstid = 1;
 	std::shared_mutex _rwlock;
@@ -129,6 +131,9 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	static void microthreadContinuation();
 	static void syscallReturn(int code);
 	static void _handleInterruptEnterForCurrentThread(bool transparent);
+	bool _keepInterruptHandlerStackLocked();
+	const StackPool::Stack* _keptInterruptHandlerStack();
+	void _takeBackInterruptHandlerStack(InterruptContext& interrupt);
 	void doWork();
 	void suspend(std::function<void()> continuation = nullptr, libsimple_lock_t* unlock = nullptr);
 	void setupKernelThread(std::function<void()> continuation);

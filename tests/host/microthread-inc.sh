@@ -19,4 +19,7 @@ sh "$here/extract-static.sh" "$root/src/thread.cpp" \
 	DarlingServer::Thread::setupKernelThread \
 	DarlingServer::Thread::syscallReturn \
 	DarlingServer::Thread::jumpToResume \
-	DarlingServer::Thread::_handleInterruptEnterForCurrentThread >> "$out"
+	DarlingServer::Thread::_handleInterruptEnterForCurrentThread \
+	DarlingServer::Thread::_keepInterruptHandlerStackLocked \
+	DarlingServer::Thread::_keptInterruptHandlerStack \
+	DarlingServer::Thread::_takeBackInterruptHandlerStack >> "$out"
