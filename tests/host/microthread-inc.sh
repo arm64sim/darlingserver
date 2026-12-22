@@ -22,4 +22,5 @@ sh "$here/extract-static.sh" "$root/src/thread.cpp" \
 	DarlingServer::Thread::_handleInterruptEnterForCurrentThread \
 	DarlingServer::Thread::_keepInterruptHandlerStackLocked \
 	DarlingServer::Thread::_keptInterruptHandlerStack \
-	DarlingServer::Thread::_takeBackInterruptHandlerStack >> "$out"
+	DarlingServer::Thread::_takeBackInterruptHandlerStack \
+	DarlingServer::Thread::_freeInterruptStacks >> "$out"

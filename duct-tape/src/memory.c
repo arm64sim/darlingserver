@@ -307,6 +307,78 @@ static void dtape_map_insert_shared_entry(dtape_map_t* map, dtape_map_shared_ent
 	dtape_mutex_unlock(&map->shared_entry_lock);
 };
 
+// A forked task maps what its parent maps, so it starts with the parent's entries: a memory entry it makes of an
+// inherited shared range shares the parent's object. (x86Sim: no sweep of the parent first, as upstream does: stale
+// entries are checked when a range is shared and pruned in the background, see dtape_map_prune_shared_entries.)
+bool dtape_vm_map_inherit_shared_entries(vm_map_t map, vm_map_t parent_map) {
+	dtape_map_shared_entry_t* parent_entry;
+	bool success = true;
+
+	if (!parent_map) {
+		return true;
+	}
+
+	dtape_mutex_lock(&parent_map->shared_entry_lock);
+	RB_FOREACH(parent_entry, dtape_map_shared_entry_head, &parent_map->shared_entries) {
+		dtape_map_shared_entry_t* entry = dtape_map_shared_entry_create(parent_entry->address,
+			parent_entry->size, parent_entry->page_offset, parent_entry->descriptor);
+		if (!entry) {
+			success = false;
+			break;
+		}
+		dtape_map_insert_shared_entry_locked(map, entry);
+	}
+	dtape_mutex_unlock(&parent_map->shared_entry_lock);
+
+	return success;
+};
+
+int dtape_task_register_shared_memory(dtape_task_t* task, int fd, uint64_t address, uint64_t size) {
+	const uint64_t page_size = sysconf(_SC_PAGESIZE);
+	vm_map_t map = task->xnu_task.map;
+	dtape_map_shared_descriptor_t* descriptor;
+	dtape_map_shared_entry_t* entry;
+	dtape_map_shared_entry_t* entry_old;
+	dtape_map_shared_entry_t* tmp;
+
+	if (fd < 0) {
+		return EBADF;
+	}
+	if (size == 0 || (address & (page_size - 1)) != 0 ||
+		(size & (page_size - 1)) != 0 || address + size < address) {
+		close(fd);
+		return EINVAL;
+	}
+
+	// x86Sim: sealed as x86sim_memfd's are, so that mtlvk can import the pages (MTLSimDriver's MTLBuffers are such
+	// mappings). libsystem_kernel creates the memfd with MFD_ALLOW_SEALING; a seal refused costs only that import.
+	fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_SEAL);
+
+	descriptor = dtape_map_shared_descriptor_create(fd, size);
+	if (!descriptor) {
+		close(fd);
+		return ENOMEM;
+	}
+	entry = dtape_map_shared_entry_create(address, size, 0, descriptor);
+	dtape_map_shared_descriptor_release(descriptor);
+	if (!entry) {
+		return ENOMEM;
+	}
+
+	// the new mapping replaced whatever was mapped there (MAP_FIXED), entries of earlier objects included
+	dtape_mutex_lock(&map->shared_entry_lock);
+	DTAPE_FOREACH_OVERLAP_SAFE(entry_old, tmp, map, address, size) {
+		if (entry_old->address + entry_old->size <= address || entry_old->address >= address + size) {
+			continue;
+		}
+		RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry_old);
+		dtape_map_shared_entry_destroy(entry_old);
+	}
+	dtape_map_insert_shared_entry_locked(map, entry);
+	dtape_mutex_unlock(&map->shared_entry_lock);
+	return 0;
+};
+
 /**
  * Returns entries in-order.
  * If the number of entries returned is equal to the space provided and the address of the last entry returned still falls

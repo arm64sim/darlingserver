@@ -134,6 +134,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	bool _keepInterruptHandlerStackLocked();
 	const StackPool::Stack* _keptInterruptHandlerStack();
 	void _takeBackInterruptHandlerStack(InterruptContext& interrupt);
+	static void _freeInterruptStacks(InterruptContext& interrupt);
 	void doWork();
 	void suspend(std::function<void()> continuation = nullptr, libsimple_lock_t* unlock = nullptr);
 	void setupKernelThread(std::function<void()> continuation);
